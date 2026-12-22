@@ -4,18 +4,18 @@ const analyzer = new GeminiComplexityAnalyzer();
 
 // Initialize with environment variable
 const initializeAnalyzer = () => {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    console.warn("GEMINI_API_KEY not found in environment variables");
+    const apiKey = process.env.GROQ_API_KEY;
+    if (!apiKey) {
+    console.warn("GROQ_API_KEY not found in environment variables");
     return false;
   }
   
   try {
     analyzer.initialize(apiKey);
-    console.log("Gemini Complexity Analyzer initialized successfully");
+    console.log("Groq Complexity Analyzer initialized successfully");
     return true;
   } catch (error) {
-    console.error("Failed to initialize Gemini Complexity Analyzer:", error);
+    console.error("Failed to initialize Groq Complexity Analyzer:", error);
     return false;
   }
 };
@@ -42,7 +42,7 @@ const analyzeComplexityController = async (req, res) => {
     }
 
     // Check if analyzer is initialized
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GROQ_API_KEY) {
       return res.status(503).json({
         success: false,
         error: "Complexity analysis service not configured"

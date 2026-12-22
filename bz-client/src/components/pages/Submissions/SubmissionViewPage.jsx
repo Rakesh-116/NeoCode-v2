@@ -29,9 +29,16 @@ const SubmissionModal = ({
   setOutputValue,
 }) => {
   language = language || submissionResult.language;
-  const sourceCode = editorRef?.current?.getValue() || submissionResult.code;
+  const sourceCode = editorRef?.current?.getValue() || submissionResult?.code || "";
   const title = submissionResult?.problem_title || null;
   const problemId = submissionResult?.problem_id || null;
+  const submissionId = submissionResult?.id || submissionResult?.submissionDetails?.id || null;
+  const subtaskInfo =
+    submissionResult?.subtaskInfo ||
+    (typeof submissionResult?.passedTestcases === "number" &&
+    typeof submissionResult?.totalTestcases === "number"
+      ? `${submissionResult.passedTestcases} / ${submissionResult.totalTestcases}`
+      : submissionResult?.message || submissionResult?.error || "Pending");
 
   // Complexity analysis states
   const [complexity, setComplexity] = useState(null);
@@ -129,7 +136,7 @@ const SubmissionModal = ({
               <>
                 for{" "}
                 <Link
-                  to={`/problems/${problemId}?submission_id=${submissionResult.id}`}
+                  to={problemId && submissionId ? `/problems/${problemId}?submission_id=${submissionId}` : "#"}
                   className="font-mono text-green-500"
                 >
                   '{title}'
@@ -179,7 +186,10 @@ const SubmissionModal = ({
                           : "text-red-500"
                       }`}
                     >
-                      {submissionResult.verdict}
+                      {submissionResult.verdict ||
+                        submissionResult.message ||
+                        submissionResult.error ||
+                        "FAILED"}
                     </h1>
                   ) : (
                     <div className="flex justify-center">
@@ -188,15 +198,14 @@ const SubmissionModal = ({
                   )}
                 </td>
                 <td className="border border-gray-600 px-4 py-2 text-[12px]">
-                  {language.toUpperCase()}
+                  {language?.toUpperCase() || "UNKNOWN"}
                 </td>
                 <td className="border border-gray-600 px-4 py-2 text-[12px]">
                   {new Date().toLocaleString()}
                 </td>
                 <td className="border border-gray-600 px-4 py-2 text-[12px]">
                   {submissionResult ? (
-                    submissionResult.id ||
-                    submissionResult.submissionDetails?.id
+                    submissionId
                   ) : (
                     <div className="flex justify-center">
                       {renderLoader(30, 30)}
@@ -204,11 +213,7 @@ const SubmissionModal = ({
                   )}
                 </td>
                 <td className="border border-gray-600 px-4 py-2 text-[12px]">
-                  {submissionResult ? (
-                    submissionResult.subtaskInfo ||
-                    `${submissionResult.passedTestcases} /
-                      ${submissionResult.totalTestcases}`
-                  ) : (
+                  {submissionResult ? subtaskInfo : (
                     <div className="flex justify-center">
                       {renderLoader(30, 30)}
                     </div>

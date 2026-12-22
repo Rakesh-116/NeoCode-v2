@@ -45,6 +45,127 @@ builtins.__import__ = secure_import
 
       const startTime = hrtime();
 
+      const execAsync = (command, options = {}) =>
+        new Promise((resolve, reject) => {
+          exec(command, options, (error, stdout, stderr) => {
+            if (error) {
+              reject(Object.assign(error, { stdout, stderr }));
+              return;
+            }
+
+            resolve({ stdout, stderr });
+          });
+        });
+
+      const waitForContainerRunning = async (containerName, timeoutMs = 8000) => {
+        const deadline = Date.now() + timeoutMs;
+
+        while (Date.now() < deadline) {
+          try {
+            const { stdout } = await execAsync(`docker inspect -f "{{.State.Running}}" ${containerName}`);
+            if ((stdout || "").trim() === "true") {
+              return true;
+            }
+          } catch {
+            // Keep polling.
+          }
+
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+
+        return false;
+      };
+
+      const ensureContainerReady = async (containerName) => {
+        try {
+          const { stdout: imageStdout } = await execAsync(`docker inspect -f "{{.Config.Image}}" ${containerName}`);
+          const imageName = (imageStdout || "").trim();
+          if (!imageName) {
+            return false;
+          }
+
+          try {
+            await execAsync(`docker rm -f ${containerName}`);
+          } catch {
+            // Ignore removal errors.
+          }
+
+          await execAsync(`docker run -d --name ${containerName} ${imageName} tail -f /dev/null`);
+          return await waitForContainerRunning(containerName, 5000);
+        } catch {
+          return false;
+        }
+      };
+
+      const copyAndRun = () => {
+        // Copy files and execute
+        exec(
+          `docker exec ${config.PYTHON_CONTAINER_NAME} mkdir -p ${executionDirectory} && docker cp ${PYTHON_WORKER_PATH} ${config.PYTHON_CONTAINER_NAME}:/${executionDirectory}/NeoCode.py && docker cp ${INPUT_FILE_PATH} ${config.PYTHON_CONTAINER_NAME}:/${executionDirectory}/input.txt`,
+          (copyError) => {
+            if (copyError) {
+              fs.rmSync(LOCAL_WORKSPACE, { recursive: true, force: true });
+              return reject({
+                success: false,
+                message: "Failed to copy files to container",
+              });
+            }
+
+            exec(
+              `docker exec -i ${config.PYTHON_CONTAINER_NAME} sh -c "timeout 3 python3 /${executionDirectory}/NeoCode.py < /${executionDirectory}/input.txt"`,
+              { timeout: 4000 },
+              (error, stdout, stderr) => {
+                const endTime = hrtime(startTime);
+                const executionTime = `${
+                  (endTime[0] * 1e9 + endTime[1]) / 1e6
+                } ms`;
+
+                exec(
+                  `docker exec ${config.PYTHON_CONTAINER_NAME} rm -rf ${executionDirectory}`,
+                  () => {
+                    fs.rmSync(LOCAL_WORKSPACE, {
+                      recursive: true,
+                      force: true,
+                    });
+
+                    if (error) {
+                      // TLE detection
+                      if (
+                        error.code === 124 ||
+                        error.killed ||
+                        stderr.includes("Command terminated") ||
+                        stderr.includes("timed out")
+                      ) {
+                        return resolve({
+                          success: false,
+                          message: "Time Limit Exceeded",
+                          error: "Time Limit Exceeded",
+                          executionTime,
+                        });
+                      }
+
+                      // Runtime Error
+                      return resolve({
+                        success: false,
+                        message: "Runtime Error",
+                        error: stderr || error.message,
+                        executionTime,
+                      });
+                    }
+
+                    // Successful Execution
+                    return resolve({
+                      success: true,
+                      output: stdout.trimEnd(),
+                      executionTime,
+                    });
+                  }
+                );
+              }
+            );
+          }
+        );
+      };
+
       // Search for the python container configured in env
       exec(
         `docker ps -q --filter "name=${config.PYTHON_CONTAINER_NAME}"`,
@@ -56,84 +177,23 @@ builtins.__import__ = secure_import
             });
           }
 
-          // Start the container if not started
-          if (!psStdout) {
-            exec(`docker start ${config.PYTHON_CONTAINER_NAME}`, (startError) => {
-              if (startError) {
+          ensureContainerReady(config.PYTHON_CONTAINER_NAME)
+            .then((ready) => {
+              if (!ready) {
                 return reject({
                   success: false,
-                  message: "Failed to start Docker container",
+                  message: `Container ${config.PYTHON_CONTAINER_NAME} is not running`,
                 });
               }
+
+              copyAndRun();
+            })
+            .catch(() => {
+              return reject({
+                success: false,
+                message: "Failed to prepare Docker container",
+              });
             });
-          }
-
-          // Copy files and execute
-          exec(
-            `docker exec ${config.PYTHON_CONTAINER_NAME} mkdir -p ${executionDirectory} && docker cp ${PYTHON_WORKER_PATH} ${config.PYTHON_CONTAINER_NAME}:/${executionDirectory}/NeoCode.py && docker cp ${INPUT_FILE_PATH} ${config.PYTHON_CONTAINER_NAME}:/${executionDirectory}/input.txt`,
-            (copyError) => {
-              if (copyError) {
-                fs.rmSync(LOCAL_WORKSPACE, { recursive: true, force: true });
-                return reject({
-                  success: false,
-                  message: "Failed to copy files to container",
-                });
-              }
-
-              exec(
-                `docker exec -i ${config.PYTHON_CONTAINER_NAME} sh -c "timeout 3 python3 /${executionDirectory}/NeoCode.py < /${executionDirectory}/input.txt"`,
-                { timeout: 4000 },
-                (error, stdout, stderr) => {
-                  const endTime = hrtime(startTime);
-                  const executionTime = `${
-                    (endTime[0] * 1e9 + endTime[1]) / 1e6
-                  } ms`;
-
-                  exec(
-                    `docker exec ${config.PYTHON_CONTAINER_NAME} rm -rf ${executionDirectory}`,
-                    () => {
-                      fs.rmSync(LOCAL_WORKSPACE, {
-                        recursive: true,
-                        force: true,
-                      });
-
-                      if (error) {
-                        // TLE detection
-                        if (
-                          error.code === 124 ||
-                          error.killed ||
-                          stderr.includes("Command terminated") ||
-                          stderr.includes("timed out")
-                        ) {
-                          return resolve({
-                            success: false,
-                            message: "Time Limit Exceeded",
-                            error: "Time Limit Exceeded",
-                            executionTime,
-                          });
-                        }
-
-                        // Runtime Error
-                        return resolve({
-                          success: false,
-                          message: "Runtime Error",
-                          error: stderr || error.message,
-                          executionTime,
-                        });
-                      }
-
-                      // Successful Execution
-                      return resolve({
-                        success: true,
-                        output: stdout.trimEnd(),
-                        executionTime,
-                      });
-                    }
-                  );
-                }
-              );
-            }
-          );
         }
       );
     } catch (error) {

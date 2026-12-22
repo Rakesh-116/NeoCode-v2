@@ -1,56 +1,45 @@
-import { GoogleGenerativeAI } from "@google/generative-ai";
+import config from "../config/index.js";
 
-class GeminiComplexityAnalyzer {
+class GroqComplexityAnalyzer {
   constructor() {
-    this.genAI = null;
+    this.apiKey = null;
     this.model = null;
+    this.baseUrl = null;
   }
 
   initialize(apiKey) {
     if (!apiKey) {
-      throw new Error("Gemini API key is required");
+      throw new Error("Groq API key is required");
     }
-    this.genAI = new GoogleGenerativeAI(apiKey);
-    this.model = this.genAI.getGenerativeModel({ model: "gemini-2.0-flash" });
+
+    this.apiKey = apiKey;
+    this.model = config.AI.GROQ.MODEL;
+    this.baseUrl = config.AI.GROQ.BASE_URL;
   }
 
   getSystemPrompt() {
-    return `You are a time complexity analyzer. Your ONLY job is to analyze code and return the time complexity in Big O notation.
+    return `You are a time complexity analyzer.
 
-CRITICAL RULES:
-1. Return ONLY the Big O notation (e.g., "O(n)", "O(n²)", "O(log n)", "O(1)", "O(n log n)")
-2. NO explanations, descriptions, or additional text
-3. NO markdown formatting
-4. If multiple complexities exist (best/average/worst case), return the worst case
-5. For recursive algorithms, consider the recurrence relation
-6. For nested loops, multiply the complexities
-7. For sequential operations, take the dominant complexity
+Return ONLY the Big O notation for the given code.
+No explanations, no markdown, no extra text.
 
-Examples of CORRECT responses:
-- "O(n)"
-- "O(n²)"
-- "O(log n)"
-- "O(n log n)"
-- "O(1)"
-- "O(2^n)"
-- "O(n!)"
-
-Examples of INCORRECT responses:
-- "The time complexity is O(n)"
-- "O(n) because there's one loop"
-- "**O(n²)**"
-- "Best case: O(1), Worst case: O(n)"
+Examples:
+- O(1)
+- O(log n)
+- O(n)
+- O(n log n)
+- O(n^2)
+- O(2^n)
 
 Analyze the following code and return ONLY the time complexity:`;
   }
 
   async analyzeComplexity(code, language) {
-    if (!this.model) {
-      throw new Error("Gemini model not initialized. Call initialize() first.");
+    if (!this.apiKey) {
+      throw new Error("Groq model not initialized. Call initialize() first.");
     }
 
-    try {
-      const prompt = `${this.getSystemPrompt()}
+    const prompt = `${this.getSystemPrompt()}
 
 Language: ${language}
 Code:
@@ -58,51 +47,86 @@ Code:
 ${code}
 \`\`\``;
 
-      const result = await this.model.generateContent(prompt);
-      const response = await result.response;
-      const complexity = response.text().trim();
+    try {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), config.AI.REQUEST_TIMEOUT);
 
-      // Validate the response format
-      if (this.isValidComplexity(complexity)) {
-        return {
-          success: true,
-          complexity: complexity,
-          language: language
-        };
-      } else {
-        // If Gemini didn't follow the format, try to extract O(...) notation
-        const extracted = this.extractComplexity(complexity);
-        if (extracted) {
-          return {
-            success: true,
-            complexity: extracted,
-            language: language
-          };
+      const response = await fetch(`${this.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify({
+          model: this.model,
+          messages: [
+            {
+              role: "user",
+              content: prompt,
+            },
+          ],
+          temperature: config.AI.GROQ.TEMPERATURE,
+          max_tokens: 32,
+        }),
+        signal: controller.signal,
+      });
+
+      clearTimeout(timeout);
+
+      if (!response.ok) {
+        let errorMessage = response.statusText;
+        try {
+          const error = await response.json();
+          errorMessage = error.error?.message || errorMessage;
+        } catch {
+          // Keep status text fallback.
         }
-        
+        throw new Error(`Groq API error: ${errorMessage}`);
+      }
+
+      const data = await response.json();
+      const text = data.choices?.[0]?.message?.content?.trim();
+
+      if (!text) {
+        throw new Error("Groq returned empty response");
+      }
+
+      const complexity = this.extractComplexity(text);
+      if (!complexity) {
         throw new Error("Invalid complexity format received from AI");
       }
+
+      return {
+        success: true,
+        complexity,
+        language,
+      };
     } catch (error) {
-      console.error("Gemini API Error:", error);
+      if (error.name === "AbortError") {
+        return {
+          success: false,
+          error: "Groq request timed out. Please try again.",
+          language,
+        };
+      }
+
       return {
         success: false,
         error: error.message || "Failed to analyze complexity",
-        language: language
+        language,
       };
     }
   }
 
-  isValidComplexity(text) {
-    // Check if the response matches O(...) pattern
-    const complexityPattern = /^O\([^)]+\)$/;
-    return complexityPattern.test(text);
-  }
-
   extractComplexity(text) {
-    // Try to extract O(...) from the response if Gemini added extra text
     const match = text.match(/O\([^)]+\)/);
-    return match ? match[0] : null;
+    if (match) {
+      return match[0].replace(/\^2/g, "^2");
+    }
+
+    const cleaned = text.trim().match(/^O\([^)]+\)$/);
+    return cleaned ? cleaned[0] : null;
   }
 }
 
-export default GeminiComplexityAnalyzer;
+export default GroqComplexityAnalyzer;

@@ -246,7 +246,7 @@ const CodeEditor = ({
     setSubmissionResult(null);
     const sourceCode = editorRef.current.getValue();
     if (normalizedProhibitedKeys !== null) {
-      if (checkForProhibitedKeys(sourceCode)) {
+      if (checkForProhibitedKeys(sourceCode, language)) {
         setOpenProhibitedKeyModal(true);
         return;
       }

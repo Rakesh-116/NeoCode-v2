@@ -8,155 +8,186 @@ import config from "../../config/index.js";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
-const CLASS_FILE_PATH = join(
-  __dirname,
-  "..",
-  "..",
-  "workers",
-  "java-worker",
-  "NeoCode.class"
-).replace(/\\/g, "/");
+const CLASS_FILE_PATH = join(__dirname, "..", "..", "workers", "java-worker", "NeoCode.class").replace(/\\/g, "/");
+
+const execAsync = (command, options = {}) =>
+    new Promise((resolve, reject) => {
+        exec(command, options, (error, stdout, stderr) => {
+            if (error) {
+                reject(Object.assign(error, { stdout, stderr }));
+                return;
+            }
+
+            resolve({ stdout, stderr });
+        });
+    });
+
+const waitForContainerRunning = async (containerName, timeoutMs = 8000) => {
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+        try {
+            const { stdout } = await execAsync(`docker inspect -f "{{.State.Running}}" ${containerName}`);
+            if ((stdout || "").trim() === "true") {
+                return true;
+            }
+        } catch {
+            // Keep polling until the timeout expires.
+        }
+
+        await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+
+    return false;
+};
+
+const ensureContainerReady = async (containerName) => {
+    try {
+        const { stdout: imageStdout } = await execAsync(
+            `docker inspect -f "{{.Config.Image}}" ${containerName}`,
+        );
+        const imageName = (imageStdout || "").trim();
+
+        if (!imageName) {
+            return false;
+        }
+
+        try {
+            await execAsync(`docker rm -f ${containerName}`);
+        } catch {
+            // If removal fails, let the run attempt surface the error.
+        }
+
+        await execAsync(`docker run -d --name ${containerName} ${imageName} tail -f /dev/null`);
+        return await waitForContainerRunning(containerName, 5000);
+    } catch {
+        return false;
+    }
+};
 
 // 💡 Sanitize risky Java code
 const sanitizeJavaCode = (code) => {
-  return code
-    .replace(/System\.exit\s*\(\s*\d*\s*\)/g, "// blocked System.exit")
-    .replace(/Runtime\.getRuntime\s*\(\)/g, "// blocked Runtime")
-    .replace(/import\s+java\.io\..*;/g, "// blocked java.io import")
-    .replace(/import\s+java\.net\..*;/g, "// blocked java.net import")
-    .replace(/import\s+java\.lang\.reflect\..*;/g, "// blocked reflection");
+    return code
+        .replace(/System\.exit\s*\(\s*\d*\s*\)/g, "// blocked System.exit")
+        .replace(/Runtime\.getRuntime\s*\(\)/g, "// blocked Runtime")
+        .replace(/import\s+java\.io\..*;/g, "// blocked java.io import")
+        .replace(/import\s+java\.net\..*;/g, "// blocked java.net import")
+        .replace(/import\s+java\.lang\.reflect\..*;/g, "// blocked reflection");
 };
 
 const executeJavaCode = async (sourceCode, input, testId) => {
-  const executionId = `exec_${testId}_${Date.now()}`;
-  const executionDirectory = `/sandbox/${executionId}`;
+    const executionId = `exec_${testId}_${Date.now()}`;
+    const executionDirectory = `/sandbox/${executionId}`;
 
-  return new Promise((resolve, reject) => {
-    try {
-      const LOCAL_WORKSPACE = join(
-        __dirname,
-        "..",
-        "..",
-        "workers",
-        "java-worker",
-        executionId
-      );
+    return new Promise((resolve, reject) => {
+        try {
+            const LOCAL_WORKSPACE = join(__dirname, "..", "..", "workers", "java-worker", executionId);
+            const LOCAL_JAVA_FILE = join(LOCAL_WORKSPACE, "NeoCode.java");
+            const LOCAL_INPUT_FILE = join(LOCAL_WORKSPACE, "input.txt");
 
-      const LOCAL_JAVA_FILE = join(LOCAL_WORKSPACE, "NeoCode.java");
-      const LOCAL_INPUT_FILE = join(LOCAL_WORKSPACE, "input.txt");
+            fs.mkdirSync(LOCAL_WORKSPACE, { recursive: true });
 
-      fs.mkdirSync(LOCAL_WORKSPACE, { recursive: true });
+            // 🧼 Sanitize user code
+            const safeCode = sanitizeJavaCode(sourceCode);
 
-      // 🧼 Sanitize user code
-      const safeCode = sanitizeJavaCode(sourceCode);
+            fs.writeFileSync(LOCAL_JAVA_FILE, safeCode, "utf-8");
+            fs.writeFileSync(LOCAL_INPUT_FILE, input, "utf-8");
 
-      fs.writeFileSync(LOCAL_JAVA_FILE, safeCode, "utf-8");
-      fs.writeFileSync(LOCAL_INPUT_FILE, input, "utf-8");
+            const startTime = hrtime();
 
-      const startTime = hrtime();
-
-      exec(
-        `docker ps -q --filter "name=${config.JAVA_CONTAINER_NAME}"`,
-        (psError, psStdout) => {
-          if (psError) {
-            return reject({
-              success: false,
-              message: `Failed to check Docker container: ${psError}`,
-            });
-          }
-
-          if (!psStdout) {
-            exec(`docker start ${config.JAVA_CONTAINER_NAME}`, (startError) => {
-              if (startError) {
-                return reject({
-                  success: false,
-                  message: `Failed to start Docker container: ${startError}`,
-                });
-              }
-            });
-          }
-
-          exec(
-            `docker exec ${config.JAVA_CONTAINER_NAME} mkdir -p ${executionDirectory} && docker cp ${LOCAL_JAVA_FILE} ${config.JAVA_CONTAINER_NAME}:${executionDirectory}/NeoCode.java && docker cp ${LOCAL_INPUT_FILE} ${config.JAVA_CONTAINER_NAME}:${executionDirectory}/input.txt`,
-            (copyError) => {
-              if (copyError) {
-                fs.rmSync(LOCAL_WORKSPACE, { recursive: true, force: true });
-                return reject({
-                  success: false,
-                  message: `Failed to copy files to container: ${copyError}`,
-                });
-              }
-
-              // Compile + Run with timeout
-              exec(
-                `docker exec -i ${config.JAVA_CONTAINER_NAME} sh -c "javac ${executionDirectory}/NeoCode.java && timeout 3 java -cp ${executionDirectory} NeoCode < ${executionDirectory}/input.txt"`,
-                { timeout: 4000 },
-                (error, stdout, stderr) => {
-                  const endTime = hrtime(startTime);
-                  const executionTime = `${
-                    (endTime[0] * 1e9 + endTime[1]) / 1e6
-                  } ms`;
-
-                  const cleanUp = () => {
-                    exec(
-                      `docker exec ${config.JAVA_CONTAINER_NAME} rm -rf ${executionDirectory}`,
-                      () => {
-                        fs.rmSync(LOCAL_WORKSPACE, {
-                          recursive: true,
-                          force: true,
-                        });
-                        fs.unlink(CLASS_FILE_PATH, (err) => {
-                          if (!err) {
-                            console.log("NeoCode.class deleted");
-                          }
-                        });
-                      }
-                    );
-                  };
-
-                  if (error) {
-                    cleanUp();
-
-                    // ⏱️ TLE Check
-                    if (
-                      error.killed ||
-                      error.signal === "SIGTERM" ||
-                      stderr.includes("timed out")
-                    ) {
-                      return resolve({
+            const runInsideContainer = async () => {
+                const ready = await ensureContainerReady(config.JAVA_CONTAINER_NAME);
+                if (!ready) {
+                    fs.rmSync(LOCAL_WORKSPACE, { recursive: true, force: true });
+                    return reject({
                         success: false,
-                        message: "Time Limit Exceeded",
-                        error: "Time Limit Exceeded",
-                        executionTime,
-                      });
-                    }
-
-                    // 💥 Runtime Error
-                    return resolve({
-                      success: false,
-                      message: "Runtime Error",
-                      error: stderr || error.message,
-                      executionTime,
+                        message: `Container ${config.JAVA_CONTAINER_NAME} is not running`,
                     });
-                  }
-
-                  cleanUp();
-
-                  return resolve({
-                    success: true,
-                    output: stdout.trimEnd(),
-                    executionTime,
-                  });
                 }
-              );
-            }
-          );
+
+                try {
+                    await execAsync(
+                        `docker exec ${config.JAVA_CONTAINER_NAME} mkdir -p ${executionDirectory} && docker cp ${LOCAL_JAVA_FILE} ${config.JAVA_CONTAINER_NAME}:${executionDirectory}/NeoCode.java && docker cp ${LOCAL_INPUT_FILE} ${config.JAVA_CONTAINER_NAME}:${executionDirectory}/input.txt`,
+                    );
+                } catch (copyError) {
+                    fs.rmSync(LOCAL_WORKSPACE, { recursive: true, force: true });
+                    return reject({
+                        success: false,
+                        message: `Failed to copy files to container: ${copyError.message || copyError}`,
+                    });
+                }
+
+                exec(
+                    `docker exec -i ${config.JAVA_CONTAINER_NAME} sh -c "javac ${executionDirectory}/NeoCode.java && timeout 3 java -cp ${executionDirectory} NeoCode < ${executionDirectory}/input.txt"`,
+                    { timeout: 4000 },
+                    (error, stdout, stderr) => {
+                        const endTime = hrtime(startTime);
+                        const executionTime = `${(endTime[0] * 1e9 + endTime[1]) / 1e6} ms`;
+
+                        const cleanUp = () => {
+                            exec(
+                                `docker exec ${config.JAVA_CONTAINER_NAME} rm -rf ${executionDirectory}`,
+                                () => {
+                                    fs.rmSync(LOCAL_WORKSPACE, { recursive: true, force: true });
+                                    fs.unlink(CLASS_FILE_PATH, (err) => {
+                                        if (!err) {
+                                            console.log("NeoCode.class deleted");
+                                        }
+                                    });
+                                },
+                            );
+                        };
+
+                        if (error) {
+                            cleanUp();
+
+                            if (error.killed || error.signal === "SIGTERM" || stderr.includes("timed out")) {
+                                return resolve({
+                                    success: false,
+                                    message: "Time Limit Exceeded",
+                                    error: "Time Limit Exceeded",
+                                    executionTime,
+                                });
+                            }
+
+                            return resolve({
+                                success: false,
+                                message: "Runtime Error",
+                                error: stderr || error.message,
+                                executionTime,
+                            });
+                        }
+
+                        cleanUp();
+
+                        return resolve({
+                            success: true,
+                            output: stdout.trimEnd(),
+                            executionTime,
+                        });
+                    },
+                );
+            };
+
+            exec(`docker ps -q --filter "name=${config.JAVA_CONTAINER_NAME}"`, (psError, psStdout) => {
+                if (psError) {
+                    return reject({
+                        success: false,
+                        message: `Failed to check Docker container: ${psError}`,
+                    });
+                }
+
+                runInsideContainer().catch((error) => {
+                    return reject({
+                        success: false,
+                        message: error?.message || "Failed to prepare Docker container",
+                    });
+                });
+            });
+        } catch (err) {
+            return reject({ success: false, message: "Internal Server Error" });
         }
-      );
-    } catch (err) {
-      return reject({ success: false, message: "Internal Server Error" });
-    }
-  });
+    });
 };
 
 export default executeJavaCode;
