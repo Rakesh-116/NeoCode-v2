@@ -4,6 +4,9 @@ FROM eclipse-temurin:17-jdk-jammy
 # Set the working directory
 WORKDIR /app
 
+# Keep the container alive so the backend can copy/execute files into it on demand.
+CMD ["tail", "-f", "/dev/null"]
+
 # Copy only necessary files
 # COPY NeoCode.java /app
 
